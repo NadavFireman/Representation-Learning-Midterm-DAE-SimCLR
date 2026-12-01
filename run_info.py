@@ -11,18 +11,22 @@ from zoneinfo import ZoneInfo
 import config
 
 TZ = ZoneInfo("Asia/Jerusalem")
-STAGE = {"pretrain": "pretrain", "pretrain_supervise_encoder": "supervised", "knn": "knn",
+STAGE = {"pretrain": "pretrain", "pretrain_simclr": "simclr", "pretrain_supervise_encoder": "supervised", "knn": "knn",
          "linear_probe": "linear_probe", "finetune": "finetune", "analysis": "analysis"}
 PERCENT = {0.01: "1pct", 0.1: "10pct", 1.0: "100pct"}
 # The DAE settings of config.py, before the flags: a name lists the ones that differ
 DAE_ARCHITECTURE = ("CHANNELS", "ACTIVATION", "PATCH_SIZE")
 DAE_TRAINING = ("LEARNING_RATE", "DAE_BATCH_SIZE", "WEIGHT_DECAY", "DAE_OPTIMIZER", "DAE_DROPOUT", "DAE_AUGMENT",
                 "DAE_SCHEDULER", "NOISE_LEVEL_END", "DAE_LOSS", "DATA_FRACTION", "NUM_EPOCHS")
-DAE_DEFAULTS = {name: getattr(config, name) for name in ("LATENT_DIM", *DAE_ARCHITECTURE, *DAE_TRAINING)}
+# SimCLR's training settings; dae_tags lists them the same way
+SIMCLR_TRAINING = ("SIMCLR_BATCH_SIZE", "SIMCLR_LR", "SIMCLR_WD", "SIMCLR_OPTIMIZER", "SIMCLR_SCHEDULER", "NUM_EPOCHS")
+DAE_DEFAULTS = {name: getattr(config, name) for name in ("LATENT_DIM", *DAE_ARCHITECTURE, *DAE_TRAINING, *SIMCLR_TRAINING)}
 DAE_TAGS = {"LATENT_DIM": "h", "CHANNELS": "c", "ACTIVATION": "act-", "PATCH_SIZE": "p", "LEARNING_RATE": "lr",
             "DAE_BATCH_SIZE": "bs", "WEIGHT_DECAY": "wd", "DAE_OPTIMIZER": "opt-", "DAE_DROPOUT": "do",
             "DAE_AUGMENT": "aug-", "DAE_SCHEDULER": "sched-", "NOISE_LEVEL_END": "to", "DAE_LOSS": "loss-",
-            "DATA_FRACTION": "data", "NUM_EPOCHS": "e"}
+            "DATA_FRACTION": "data", "NUM_EPOCHS": "e",
+            "SIMCLR_BATCH_SIZE": "bs", "SIMCLR_LR": "lr", "SIMCLR_WD": "wd", "SIMCLR_OPTIMIZER": "opt-",
+            "SIMCLR_SCHEDULER": "sched-"}
 
 
 def now():
@@ -42,6 +46,13 @@ def dae_tags(names):
     return text
 
 
+def simclr_tags(trial=False):
+    """The SimCLR loss, its tau or margin and the recipe, e.g. "nt_xent_t0.1_crop+color+blur".
+    trial (a search or tuning run, as for the DAE): also the training settings that differ from config, e.g. "_bs64"."""
+    param = f"m{config.TRIPLET_MARGIN:g}" if config.CONTRASTIVE_LOSS == "triplet" else f"t{config.TEMPERATURE:g}"
+    return f"{config.CONTRASTIVE_LOSS}_{param}_{config.RECIPE}" + (dae_tags(SIMCLR_TRAINING) if trial else "")
+
+
 def what(mode):
     """The encoder (DAE, AE, random, supervised), and the dataset and labels of the run."""
     name = os.path.basename(config.ENCODER_PATH or "random")
@@ -53,11 +64,13 @@ def what(mode):
             encoder += f"+{config.NOISE_TYPE2}{config.NOISE_LEVEL2}"  # the second noise
         if config.BACKBONE == "resnet18" and config.DECODER == "light":
             encoder += "-lightdec"
+    elif name.startswith("simclr_"):
+        encoder = "SimCLR-" + simclr_tags(mode == "pretrain_simclr" and (config.SEARCH or config.TUNE))
     else:
         encoder = "supervised" if name.startswith("supervised") else "random"
     if mode == "pretrain_supervise_encoder":
         return PERCENT[config.LABEL_FRACTION]
-    if mode == "pretrain":
+    if mode in config.PRETRAIN_MODES:
         return encoder
     text = f"{encoder}_on_{config.DATASET}"
     return text + f"_{PERCENT[config.LABEL_FRACTION]}" if mode == "finetune" else text
@@ -73,6 +86,8 @@ def folder_name(mode):
     if mode == "pretrain":  # a search or tuning trial also lists its training settings
         trial = config.SEARCH or config.TUNE
         suffix += dae_tags(("LATENT_DIM", *DAE_ARCHITECTURE, *(DAE_TRAINING if trial else ())))
+    if mode == "pretrain_simclr":  # its training settings are already in what(mode)
+        suffix += dae_tags(("LATENT_DIM", "CHANNELS", "ACTIVATION"))
     if mode in ("linear_probe", "finetune", "pretrain_supervise_encoder"):  # the hyperparameters that differ from config
         for tag, value, default in (("lr", config.CLASSIFIER_LR, None), ("hm", config.HEAD_LR_MULT, 1.0),
                                     ("bs", config.BATCH_SIZE, 256), ("wd", config.CLASSIFIER_WD, 0.0),
@@ -83,7 +98,7 @@ def folder_name(mode):
                 suffix += f"_{tag}{value:g}" if isinstance(value, float) else f"_{tag}{value}"
     if mode in ("knn", "analysis"):
         suffix += dae_tags(("CHANNELS", "ACTIVATION"))  # the encoder they load
-    elif mode != "pretrain":
+    elif mode not in config.PRETRAIN_MODES:
         suffix += dae_tags(("CHANNELS",))
     suffix += f"_seed{config.TRAIN_SEED}"  # every run, seed 42 too
     if os.path.isdir(config.OUTPUT_DIR):
@@ -108,6 +123,14 @@ def settings(mode, model):
                   f"augment {config.DAE_AUGMENT}", f"{config.DAE_OPTIMIZER} lr {config.LEARNING_RATE}, weight decay {config.WEIGHT_DECAY}",
                   f"scheduler {config.DAE_SCHEDULER}", f"batch {config.DAE_BATCH_SIZE}",
                   f"{config.DATA_FRACTION:.0%} of the training images", f"{epochs} epochs, checkpoint: best val k-NN"]
+    elif mode == "pretrain_simclr":
+        loss = f"margin {config.TRIPLET_MARGIN}" if config.CONTRASTIVE_LOSS == "triplet" else f"tau {config.TEMPERATURE}"
+        epochs = config.SWEEP_NUM_EPOCHS if config.SEARCH else config.NUM_EPOCHS
+        parts += [f"channels {config.CHANNELS[0]}-{config.CHANNELS[1]}", f"activation {config.ACTIVATION or 'the backbone own'}",
+                  f"loss {config.CONTRASTIVE_LOSS} ({loss})", f"recipe {config.RECIPE}", f"projector {config.PROJECTOR_DIM}",
+                  f"{config.SIMCLR_OPTIMIZER} lr {config.SIMCLR_LR}, weight decay {config.SIMCLR_WD}",
+                  f"scheduler {config.SIMCLR_SCHEDULER}", f"batch {config.SIMCLR_BATCH_SIZE}",
+                  f"{epochs} epochs, checkpoint: best val k-NN"]
     elif mode in ("knn", "analysis"):
         parts += [f"k-NN k={config.KNN_K}, no training"]
     else:

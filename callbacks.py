@@ -30,7 +30,7 @@ class EpochMetricsCallback(Callback):
     with different numbers of steps line up. The test curve goes under "epoch/test_..."."""
 
     METRICS = ["loss", "accuracy", "top5_accuracy", "precision", "recall", "f1", "auroc", "calibration_error",
-               "knn_top1", "knn_top5"]
+               "knn_top1", "knn_top5", "alignment", "uniformity", "z_std"]  # the last three: SimCLR only
 
     def _log_metrics(self, trainer, names):
         metrics = {}

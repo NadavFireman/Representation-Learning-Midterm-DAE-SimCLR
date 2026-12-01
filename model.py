@@ -1,11 +1,13 @@
 import torch
 from torch import nn, optim
+import torch.nn.functional as F
 import pytorch_lightning as pl
 import torchmetrics
 import torchvision
 from torchvision.models.resnet import BasicBlock
 
 from augmentations import TINY_IMAGENET_MEAN, TINY_IMAGENET_STD
+from losses import alignment, dcl_loss, nt_xent_loss, triplet_loss, uniformity
 
 BACKBONES = ("small", "resnet18")  # --backbone: the encoder of every model
 DECODERS = ("light", "resnet18")  # --decoder: the decoder of the DAE
@@ -17,6 +19,7 @@ OPTIMIZERS = {"adamw": optim.AdamW, "adam": optim.Adam, "nadam": optim.NAdam, "r
 # --noise_type of the DAE; patch_mask (MAE) and block (context encoder) hide regions, not pixels
 NOISE_TYPES = ("gaussian", "mask", "salt_pepper", "patch_mask", "block")
 SCHEDULERS = ("none", "cosine")  # --scheduler of the DAE
+CONTRASTIVE_LOSSES = ("nt_xent", "triplet", "dcl")  # --contrastive_loss of SimCLR
 
 
 def build_encoder(latent_dim, backbone="small", activation=None, channels=(32, 64)):
@@ -381,3 +384,114 @@ class SupervisedEncoder(EncoderClassifier):
         super().__init__(learning_rate, num_classes, latent_dim, encoder_path=None, freeze_encoder=False,
                          backbone=backbone, label_smoothing=label_smoothing, dropout=dropout, weight_decay=weight_decay,
                          optimizer=optimizer, activation=activation, channels=channels)
+
+
+class SimCLR(pl.LightningModule):
+    """The course SimCLR (lec4-lec6): a contrastive loss on z = g(f(x)) of two views of each image.
+
+    f is build_encoder (small or resnet18), the same as the DAE's, so the saved encoder file works
+    with the k-NN and EncoderClassifier as is. There is no decoder; g, the projector, is dropped after pretraining.
+    loss_name: "nt_xent" and "dcl" use temperature, "triplet" uses margin.
+    """
+
+    def __init__(self, learning_rate, latent_dim, projector_dim=128, temperature=0.07, margin=0.2,
+                 loss_name="nt_xent", weight_decay=0.0, backbone="small", activation=None, channels=(32, 64),
+                 optimizer="adamw", scheduler="none"):
+        super().__init__()
+        self.save_hyperparameters()  # the arguments -> self.hparams
+        if loss_name not in CONTRASTIVE_LOSSES:
+            raise ValueError(f"unknown loss {loss_name!r}, use one of {CONTRASTIVE_LOSSES}")
+
+        self.encoder = build_encoder(latent_dim, backbone, activation, channels)  # the same f as the DAE
+        # g(h): Linear -> ReLU -> Linear, with a 4x wider hidden layer (as in the course)
+        self.projector = nn.Sequential(
+            nn.Linear(latent_dim, 4 * projector_dim),  # [B, latent_dim] -> [B, 4 * projector_dim]
+            nn.ReLU(inplace=True),
+            nn.Linear(4 * projector_dim, projector_dim),  # [B, 4 * projector_dim] -> [B, projector_dim]
+        )
+
+    def forward(self, x):
+        return self.projector(self.encoder(x))  # [B, 3, 64, 64] -> [B, projector_dim]
+
+    def training_step(self, batch, batch_idx):
+        loss = self._common_step(batch, "train")
+        if batch_idx % 100 == 0:
+            (xi, xj), _ = batch
+            self._log_views(xi, xj)
+        return loss
+
+    def validation_step(self, batch, batch_idx, dataloader_idx=0):
+        # dataloader_idx 1 is the test set, for the test curve only
+        return self._common_step(batch, "testcurve" if dataloader_idx == 1 else "val")
+
+    def test_step(self, batch, batch_idx):
+        return self._common_step(batch, "test")
+
+    def _common_step(self, batch, mode):
+        (xi, xj), _ = batch  # two views, each [B, 3, 64, 64]; the label is unused
+        z1, z2 = self(xi), self(xj)
+
+        if self.hparams.loss_name == "nt_xent":
+            loss = nt_xent_loss(z1, z2, self.hparams.temperature)
+        elif self.hparams.loss_name == "triplet":
+            loss = triplet_loss(z1, z2, self.hparams.margin)
+        else:
+            loss = dcl_loss(z1, z2, self.hparams.temperature)
+
+        train = mode == "train"
+        # add_dataloader_idx=False keeps the names "val_..." with two loaders
+        self.log(f"{mode}_loss", loss, on_step=train, on_epoch=True, prog_bar=mode != "testcurve", add_dataloader_idx=False)
+        stats = self._pair_stats(z1, z2)
+        if not train:
+            # The assignment's checks on the embeddings: alignment, uniformity, per-dimension std of z_hat (collapse -> 0)
+            z1, z2 = z1.detach().float(), z2.detach().float()
+            z_hat = F.normalize(torch.cat([z1, z2]), dim=-1)
+            stats.update(alignment=alignment(z1, z2), uniformity=uniformity(z_hat), z_std=z_hat.std(dim=0).mean())
+        self.log_dict({f"{mode}_{name}": value for name, value in stats.items()},
+                      on_step=train, on_epoch=True, add_dataloader_idx=False)
+        return loss
+
+    def _pair_stats(self, z1, z2):
+        """Scalars for TensorBoard, from the course. They are not part of the loss."""
+        z1 = F.normalize(z1.detach(), dim=-1)
+        z2 = F.normalize(z2.detach(), dim=-1)
+        # Cosine similarity of every anchor in z1 with every view in z2.
+        pair = torch.mm(z1, z2.t())  # [B, B]
+        eye = torch.eye(pair.shape[0], dtype=torch.bool, device=pair.device)
+        n_negatives = pair.shape[0] * (pair.shape[0] - 1)
+        stats = {
+            "pos_sim": pair.diag().mean(),
+            "neg_sim": pair.masked_fill(eye, 0).sum() / n_negatives,
+        }
+
+        if self.hparams.loss_name in ("nt_xent", "dcl"):
+            # Rank of the matching view among the other 2B - 1 rows. 0 means it is the nearest.
+            out = torch.cat([z1, z2], dim=0)
+            sim = torch.mm(out, out.t())
+            n = sim.shape[0]
+            self_mask = torch.eye(n, dtype=torch.bool, device=sim.device)
+            index = torch.arange(n, device=sim.device)
+            positive = sim[index, (index + n // 2) % n]
+            rank = ((sim > positive.unsqueeze(1)) & ~self_mask).sum(dim=1)
+            stats["acc_top1"] = (rank == 0).float().mean()
+            stats["acc_top5"] = (rank < 5).float().mean()
+            stats["acc_mean_pos"] = (rank + 1).float().mean()
+        else:
+            # Share of negatives that still violate the margin.
+            dist = (2 - 2 * pair).clamp(min=0)
+            positive = dist.diag().unsqueeze(1)
+            violate = (positive - dist + self.hparams.margin > 0) & ~eye
+            stats["active"] = violate.float().sum() / (~eye).float().sum()
+        return stats
+
+    def _log_views(self, xi, xj):
+        """Top row: xi. Bottom row: xj."""
+        if self.logger is None:
+            return
+        n = min(8, xi.size(0))
+        images = torch.cat([xi[:n], xj[:n]]).detach().float().cpu()
+        grid = torchvision.utils.make_grid(images, nrow=n, normalize=True)  # rescaled to [0, 1] for display
+        self.logger.experiment.add_image("contrastive_views", grid, self.global_step)
+
+    # the same optimizer and scheduler as the DAE (the hparams have the same names)
+    configure_optimizers = DenoisingAutoEncoder.configure_optimizers

@@ -33,3 +33,41 @@ def build_transforms(image_size=64, augment="flip"):
     train_transform = v2.Compose(resize + AUGMENTS[augment] + [normalize])
     eval_transform = v2.Compose(resize + [normalize])
     return train_transform, eval_transform
+
+
+class ContrastiveTransformations:
+    """Apply one transform twice and return the two views.
+
+    Each call samples new random parameters, so xi and xj differ.
+    The base transform is whatever policy you pass in.
+    """
+
+    def __init__(self, base_transforms):
+        self.base_transforms = base_transforms
+
+    def __call__(self, x):
+        xi = self.base_transforms(x)
+        xj = self.base_transforms(x)
+        return xi, xj
+
+
+# --recipe: the B2 pool. A recipe joins names with "+", applied in this order
+SIMCLR_POOL = {
+    "crop": [v2.RandomResizedCrop(64, antialias=True), v2.RandomHorizontalFlip(p=0.5)],
+    "color": [v2.RandomApply([v2.ColorJitter(0.8, 0.8, 0.8, 0.2)], p=0.8), v2.RandomGrayscale(p=0.2)],
+    "blur": [v2.RandomApply([v2.GaussianBlur(kernel_size=7, sigma=(0.1, 2.0))], p=0.5)],  # ~10% of 64, odd
+    "cutout": [v2.RandomErasing(p=0.5, scale=(0.02, 0.25), value=0)],
+}
+SIMCLR_DEFAULT = "crop+color+blur"  # the SimCLR recipe from lec4
+
+
+def build_simclr_transform(recipe=SIMCLR_DEFAULT, image_size=64):
+    """One SimCLR view: same resize as build_transforms, the recipe's augmentations, then normalize."""
+    names = recipe.split("+")
+    unknown = set(names) - set(SIMCLR_POOL)
+    if unknown:
+        raise ValueError(f"unknown augmentations: {unknown}")
+    augs = [aug for name in SIMCLR_POOL if name in names for aug in SIMCLR_POOL[name]]
+    resize = [v2.ToImage(), v2.ToDtype(torch.float32, scale=True),
+              v2.Resize(image_size, antialias=True), v2.CenterCrop(image_size)]
+    return v2.Compose(resize + augs + [v2.Normalize(TINY_IMAGENET_MEAN, TINY_IMAGENET_STD)])

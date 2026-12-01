@@ -3,13 +3,14 @@ import os
 
 import config
 import run_info
-from augmentations import AUGMENTS
+from augmentations import AUGMENTS, SIMCLR_DEFAULT, SIMCLR_POOL
 from datamodule import NUM_CLASSES
-from model import (ACTIVATIONS, BACKBONES, DECODERS, NOISE_TYPES, OPTIMIZERS, SCHEDULERS, DenoisingAutoEncoder,
-                   EncoderClassifier, SupervisedEncoder)
+from model import (ACTIVATIONS, BACKBONES, CONTRASTIVE_LOSSES, DECODERS, NOISE_TYPES, OPTIMIZERS, SCHEDULERS,
+                   DenoisingAutoEncoder, EncoderClassifier, SimCLR, SupervisedEncoder)
 
 MODES = (  # --mode
     "pretrain",  # the DAE (--noise_level 0 = the plain AE)
+    "pretrain_simclr",  # Part B: SimCLR with --contrastive_loss and --recipe
     "pretrain_supervise_encoder",  # the same encoder trained with labels
     "linear_probe",  # a new head on a frozen saved encoder
     "finetune",  # the same, and the encoder trains too
@@ -17,8 +18,9 @@ MODES = (  # --mode
     "analysis",  # no training: the A4 and A5 evidence
 )
 DATASETS = {"tinyimagenet": "TinyImageNet", "cifar100": "CIFAR100"}
-# --encoder: the file pretrain (dae) or pretrain_supervise_encoder (supervised) saved; random: no file
-ENCODERS = ("dae", "supervised", "random")
+# --encoder: the file pretrain (dae), pretrain_simclr (simclr) or pretrain_supervise_encoder (supervised) saved;
+# random: no file
+ENCODERS = ("dae", "simclr", "supervised", "random")
 
 
 def architecture_tag(encoder):
@@ -39,6 +41,11 @@ def encoder_path(encoder, pretrain_dataset, writing=False):
         if config.ACTIVATION:
             name += f"_{config.ACTIVATION}"  # loading it needs the same --activation
         name += run_info.dae_tags(("CHANNELS",))  # the same channels as the DAE it is compared with
+    elif encoder == "simclr":
+        # the loss, its tau or margin and the recipe; a search or tuning trial also lists its training settings
+        trial = writing and (config.SEARCH or config.TUNE)
+        name = f"simclr_{pretrain_dataset}_{run_info.simclr_tags(trial)}_{config.LATENT_DIM}{architecture_tag(encoder)}_s{config.TRAIN_SEED}"
+        name += run_info.dae_tags(("CHANNELS", "ACTIVATION"))
     else:
         name = f"dae_{pretrain_dataset}_{config.NOISE_TYPE}_{config.NOISE_LEVEL}_{config.LATENT_DIM}{architecture_tag(encoder)}_s{config.TRAIN_SEED}"
         if config.NOISE_TYPE2 != "none":
@@ -76,6 +83,12 @@ def parse_args():
     parser.add_argument("--noise_level_end", type=float, default=config.NOISE_LEVEL_END,
                         help="Rising noise: from --noise_level in the first epoch to this in the last.")
     parser.add_argument("--loss", choices=("mse", "l1"), default=config.DAE_LOSS, help="The DAE's reconstruction loss.")
+    # Part B: SimCLR. The modes that load a SimCLR encoder need the same values, which are part of its file name
+    parser.add_argument("--contrastive_loss", choices=CONTRASTIVE_LOSSES, default=config.CONTRASTIVE_LOSS)
+    parser.add_argument("--temperature", type=float, default=config.TEMPERATURE, help="tau of nt_xent and dcl.")
+    parser.add_argument("--margin", type=float, default=config.TRIPLET_MARGIN, help="m of triplet.")
+    parser.add_argument("--recipe", default=SIMCLR_DEFAULT,
+                        help=f"The SimCLR augmentations joined with '+', from: {', '.join(SIMCLR_POOL)}.")
     parser.add_argument("--latent_dim", type=int, default=config.LATENT_DIM)
     parser.add_argument("--channels", type=int, nargs=2, default=config.CHANNELS, metavar=("C1", "C2"),
                         help="The output channels of the small encoder's two conv layers.")
@@ -158,6 +171,16 @@ def parse_args():
         parser.error("--finetune_from needs --mode finetune and --backbone resnet18")
     if args.activation == ("relu" if args.backbone == "resnet18" else "gelu"):
         args.activation = None  # the backbone's own
+    if not set(args.recipe.split("+")) <= set(SIMCLR_POOL):
+        parser.error(f"--recipe {args.recipe}: use names from {', '.join(SIMCLR_POOL)} joined with '+'")
+    if args.mode == "pretrain_simclr" and (args.dropout is not None or args.augment is not None):
+        parser.error("pretrain_simclr has no dropout, and its augmentations are --recipe")
+    config.CONTRASTIVE_LOSS = args.contrastive_loss
+    config.TEMPERATURE = args.temperature
+    config.TRIPLET_MARGIN = args.margin
+    config.RECIPE = args.recipe
+    if args.mode == "pretrain_simclr":
+        config.SIMCLR_SCHEDULER = args.scheduler
     config.OUTPUT_DIR = args.output_dir
     config.DATASET = DATASETS[args.dataset]
     config.NOISE_TYPE = args.noise_type
@@ -178,9 +201,12 @@ def parse_args():
     config.TRAIN_SEED = args.seed
     config.SEARCH = args.search
     config.FINETUNE_FROM = args.finetune_from
-    # The training flags set the DAE's settings in pretrain, the classifier's otherwise
+    # The training flags set the DAE's settings in pretrain, SimCLR's in pretrain_simclr, the classifier's otherwise
     names = (("LEARNING_RATE", "DAE_BATCH_SIZE", "WEIGHT_DECAY", "DAE_DROPOUT", "DAE_AUGMENT", "DAE_OPTIMIZER")
              if args.mode == "pretrain" else
+             # --dropout and --augment are None here (checked above)
+             ("SIMCLR_LR", "SIMCLR_BATCH_SIZE", "SIMCLR_WD", "DROPOUT", "AUGMENT", "SIMCLR_OPTIMIZER")
+             if args.mode == "pretrain_simclr" else
              ("CLASSIFIER_LR", "BATCH_SIZE", "CLASSIFIER_WD", "DROPOUT", "AUGMENT", "OPTIMIZER"))
     flags = dict(zip(names, (args.lr, args.batch_size, args.wd, args.dropout, args.augment, args.optimizer)),
                  HEAD_LR_MULT=args.head_lr_mult, LABEL_SMOOTHING=args.label_smoothing)
@@ -204,6 +230,8 @@ def parse_args():
     # pretrain writes the encoder; the other modes read one (trained on --pretrain_dataset).
     if args.mode == "pretrain":
         config.ENCODER_PATH = encoder_path("dae", config.DATASET, writing=True)
+    elif args.mode == "pretrain_simclr":
+        config.ENCODER_PATH = encoder_path("simclr", config.DATASET, writing=True)
     elif args.mode == "pretrain_supervise_encoder":
         config.ENCODER_PATH = encoder_path("supervised", config.DATASET, writing=True)
     else:
@@ -234,6 +262,22 @@ def build_model(mode):
             noise_level2=config.NOISE_LEVEL2,
             noise_level_end=config.NOISE_LEVEL_END,
             loss=config.DAE_LOSS,
+        )
+
+    if mode == "pretrain_simclr":
+        return SimCLR(
+            learning_rate=config.SIMCLR_LR,
+            latent_dim=config.LATENT_DIM,
+            projector_dim=config.PROJECTOR_DIM,
+            temperature=config.TEMPERATURE,
+            margin=config.TRIPLET_MARGIN,
+            loss_name=config.CONTRASTIVE_LOSS,
+            weight_decay=config.SIMCLR_WD,
+            backbone=config.BACKBONE,
+            activation=config.ACTIVATION,
+            channels=config.CHANNELS,
+            optimizer=config.SIMCLR_OPTIMIZER,
+            scheduler=config.SIMCLR_SCHEDULER,
         )
 
     if mode == "pretrain_supervise_encoder":

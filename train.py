@@ -16,6 +16,15 @@ import run_info
 torch.set_float32_matmul_precision("medium")  # to make lightning happy
 
 
+def save_sweep_row(file_name, row, keys):
+    """Add one search trial to OUTPUT_DIR/file_name; a trial that is run again replaces its row."""
+    path = os.path.join(config.OUTPUT_DIR, file_name)
+    rows = pd.DataFrame([row])
+    if os.path.exists(path):
+        rows = pd.concat([pd.read_csv(path), rows])
+    rows.drop_duplicates(subset=keys, keep="last").to_csv(path, index=False)
+
+
 def run(mode):
     """Train and evaluate one experiment. mode: config.MODEL_NAME, or --mode."""
     pl.seed_everything(config.TRAIN_SEED)  # same initialization and data order -> fair comparison
@@ -49,21 +58,21 @@ def run(mode):
     label_fraction = config.DATA_FRACTION if mode == "pretrain" else config.LABEL_FRACTION
     if config.SEARCH:
         num_epochs = config.SWEEP_NUM_EPOCHS  # proxy setting for tuning
-    elif mode == "pretrain":
-        num_epochs = config.NUM_EPOCHS  # the DAE: fixed, no early stopping
+    elif mode in config.PRETRAIN_MODES:
+        num_epochs = config.NUM_EPOCHS  # the DAE and SimCLR: fixed, no early stopping
     else:
         num_epochs = config.TARGET_NUM_EPOCHS  # the classifiers: a cap in rounds, EarlyStopping ends them sooner
     # Epochs per round: a round is as many images as 100% of the labels (config.TARGET_NUM_EPOCHS)
-    every = 1 if mode == "pretrain" or config.SEARCH else max(1, round(1 / label_fraction))
-    # A DAE search trial scores its k-NN every SEARCH_KNN_EVERY epochs only, to be faster
-    val_every = config.SEARCH_KNN_EVERY if mode == "pretrain" and config.SEARCH else every
+    every = 1 if mode in config.PRETRAIN_MODES or config.SEARCH else max(1, round(1 / label_fraction))
+    # A DAE or SimCLR search trial scores its k-NN every SEARCH_KNN_EVERY epochs only, to be faster
+    val_every = config.SEARCH_KNN_EVERY if mode in config.PRETRAIN_MODES and config.SEARCH else every
 
     # This run's own config file: every value of config.py as this run used it (hparams.yaml).
     settings = {name: getattr(config, name) for name in dir(config) if name.isupper()}
     settings.update(MODE=mode, RUN_NUM_EPOCHS=num_epochs, RUN_LABEL_FRACTION=label_fraction)
     logger.log_hyperparams(settings)
 
-    batch_size = config.DAE_BATCH_SIZE if mode == "pretrain" else config.BATCH_SIZE
+    batch_size = {"pretrain": config.DAE_BATCH_SIZE, "pretrain_simclr": config.SIMCLR_BATCH_SIZE}.get(mode, config.BATCH_SIZE)
     dm = ImageDataModule(
         data_dir=config.DATA_DIR,
         batch_size=batch_size,
@@ -74,6 +83,8 @@ def run(mode):
         test_curve=config.TEST_CURVE and not config.SEARCH,  # a search trial never uses the test set
         eval_batch_size=config.EVAL_BATCH_SIZE,
         augment=config.DAE_AUGMENT if mode == "pretrain" else config.AUGMENT,
+        two_views=mode == "pretrain_simclr",  # SimCLR: (xi, xj) pairs; the k-NN loaders stay single images
+        recipe=config.RECIPE,
     )
 
     if mode == "knn":
@@ -95,9 +106,9 @@ def run(mode):
     timer = Timer()  # the training time; kept in the checkpoint, so it adds up over a disconnect
     callbacks = [MyPrintingCallback(), ColabProgressBar(refresh_rate=20), EpochMetricsCallback(), timer]
     checkpoint_dir = os.path.join(logger.log_dir, "checkpoints")
-    if mode == "pretrain":
+    if mode in config.PRETRAIN_MODES:
         callbacks.append(KNNCallback())  # val k-NN (and the test curve) every epoch, test k-NN at the end
-        # The DAE is judged by its h: keep the epoch with the best val k-NN.
+        # The DAE and SimCLR are judged by their h: keep the epoch with the best val k-NN.
         callbacks.append(ModelCheckpoint(dirpath=checkpoint_dir, monitor="val_knn_top1", mode="max"))
     else:
         callbacks.append(ConfusionMatrixCallback())  # a classifier: its test confusion matrix
@@ -151,12 +162,15 @@ def run(mode):
             row = {name: getattr(config, name.upper()) for name in config.SWEEP}  # "noise_type" -> config.NOISE_TYPE
             row["seed"] = config.TRAIN_SEED
             row.update({key: val_results[0][key] for key in ("val_loss", "val_knn_top1", "val_knn_top5")})
-            sweep_results = os.path.join(config.OUTPUT_DIR, "sweep_results.csv")
-            rows = pd.DataFrame([row])
-            if os.path.exists(sweep_results):
-                rows = pd.concat([pd.read_csv(sweep_results), rows])
-            # One row per trial: a trial that is run again replaces its row.
-            rows.drop_duplicates(subset=[*config.SWEEP, "seed"], keep="last").to_csv(sweep_results, index=False)
+            save_sweep_row("sweep_results.csv", row, [*config.SWEEP, "seed"])
+        elif mode == "pretrain_simclr":
+            # B1 (tau, m) and B2 (recipes): one row per trial in sweep_results_simclr.csv
+            keys = ["contrastive_loss", "temperature", "margin", "recipe", "batch_size", "seed"]
+            row = dict(zip(keys, (config.CONTRASTIVE_LOSS, config.TEMPERATURE, config.TRIPLET_MARGIN, config.RECIPE,
+                                  config.SIMCLR_BATCH_SIZE, config.TRAIN_SEED)))
+            row.update({key: val_results[0][key] for key in ("val_loss", "val_knn_top1", "val_knn_top5",
+                                                             "val_alignment", "val_uniformity", "val_z_std")})
+            save_sweep_row("sweep_results_simclr.csv", row, keys)
         return save_results(val_results[0])  # results.json: a finished trial is skipped when run again
 
     results = trainer.test(model, dm, ckpt_path="best")
@@ -175,6 +189,9 @@ if __name__ == "__main__":
         print("\nTest results:")
         if args.mode == "pretrain":
             print(f"  {args.mode:<28} ({config.DATASET}): reconstruction MSE {results['test_loss']:.4f}, "
+                  f"k-NN top-1 {results['test_knn_top1']:.3f}, top-5 {results['test_knn_top5']:.3f}")
+        elif args.mode == "pretrain_simclr":
+            print(f"  {args.mode:<28} ({config.DATASET}): {config.CONTRASTIVE_LOSS} {results['test_loss']:.4f}, "
                   f"k-NN top-1 {results['test_knn_top1']:.3f}, top-5 {results['test_knn_top5']:.3f}")
         elif args.mode in ("knn", "analysis"):
             print(f"  {args.mode:<28} ({config.DATASET}): k-NN top-1 {results['test_knn_top1']:.3f}, "

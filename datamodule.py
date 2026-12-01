@@ -6,7 +6,7 @@ import pytorch_lightning as pl
 from datasets import load_dataset
 from sklearn.model_selection import train_test_split
 
-from augmentations import build_transforms
+from augmentations import SIMCLR_DEFAULT, ContrastiveTransformations, build_simclr_transform, build_transforms
 
 NUM_CLASSES = {"TinyImageNet": 200, "CIFAR100": 100}
 
@@ -40,7 +40,7 @@ class ImageDataModule(pl.LightningDataModule):
 
     def __init__(self, data_dir, batch_size, num_workers, dataset_name="TinyImageNet",
                  label_fraction=1.0, n_val_per_class=50, image_size=64, seed=42, test_curve=False, eval_batch_size=None,
-                 augment="flip"):
+                 augment="flip", two_views=False, recipe=SIMCLR_DEFAULT):
         super().__init__()
         self.data_dir = data_dir
         self.batch_size = batch_size
@@ -53,6 +53,8 @@ class ImageDataModule(pl.LightningDataModule):
         self.test_curve = test_curve
         self.eval_batch_size = eval_batch_size or batch_size  # val, test and the k-NN bank
         self.augment = augment  # augmentations.AUGMENTS: what the training images get
+        self.two_views = two_views  # SimCLR: train, val and test items are (xi, xj)
+        self.recipe = recipe  # augmentations.SIMCLR_POOL names joined with "+"
         self.num_classes = NUM_CLASSES[dataset_name]
 
     def _load(self, train_transform, eval_transform):
@@ -105,19 +107,29 @@ class ImageDataModule(pl.LightningDataModule):
         self.val_ds = Subset(train_eval_base, val_idx)
         self.test_ds = test_base
 
+        if self.two_views:
+            # SimCLR: train, val and test give pairs. bank_ds/val_ds/test_ds stay single eval images for the k-NN
+            pairs = ContrastiveTransformations(build_simclr_transform(self.recipe, self.image_size))
+            pairs_train, _, pairs_test, _ = self._load(pairs, pairs)
+            self.train_ds = Subset(pairs_train, train_idx)
+            self.val_pairs_ds = Subset(pairs_train, val_idx)
+            self.test_pairs_ds = pairs_test
+
     def class_names(self):
         """The name of every class, by label (Tiny-ImageNet: WordNet ids). Needs setup() first."""
         if self.dataset_name == "TinyImageNet":
             return self.test_ds.hf_split.features["label"].names
         return self.test_ds.classes
 
-    def _dataloader(self, dataset, shuffle, persistent=True):
+    def _dataloader(self, dataset, shuffle, persistent=True, batch_size=None):
         # persistent=False: a loader used once (the k-NN's), whose workers need not stay
+        # batch_size: SimCLR val/test pairs use the training size, since the batch holds the negatives
         return DataLoader(
             dataset,
-            batch_size=self.batch_size if shuffle else self.eval_batch_size,  # shuffle: the training set
+            batch_size=batch_size or (self.batch_size if shuffle else self.eval_batch_size),  # shuffle: the training set
             num_workers=self.num_workers,
             shuffle=shuffle,
+            drop_last=shuffle and self.two_views,  # SimCLR: a short last batch has fewer negatives (as in lec4)
             persistent_workers=persistent and self.num_workers > 0,  # keep the workers between epochs
             pin_memory=torch.cuda.is_available(),  # faster copy to the GPU
         )
@@ -142,9 +154,15 @@ class ImageDataModule(pl.LightningDataModule):
 
     def val_dataloader(self):
         # Two loaders: validation_step gets dataloader_idx 0 (val) and 1 (test).
+        if self.two_views:
+            val = self._dataloader(self.val_pairs_ds, shuffle=False, batch_size=self.batch_size)
+            test = self._dataloader(self.test_pairs_ds, shuffle=False, batch_size=self.batch_size)
+            return [val, test] if self.test_curve else val
         if self.test_curve:
             return [self.split_dataloader("val"), self.split_dataloader("test")]
         return self.split_dataloader("val")
 
     def test_dataloader(self):
+        if self.two_views:
+            return self._dataloader(self.test_pairs_ds, shuffle=False, batch_size=self.batch_size)
         return self.split_dataloader("test")
