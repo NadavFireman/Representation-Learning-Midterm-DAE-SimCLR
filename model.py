@@ -411,7 +411,10 @@ class SimCLR(pl.LightningModule):
         )
 
     def forward(self, x):
-        return self.projector(self.encoder(x))  # [B, 3, 64, 64] -> [B, projector_dim]
+        h = self.encoder(x)  # [B, 3, 64, 64] -> [B, latent_dim]
+        # g in float32: nothing bounds the scale of z, and late in training it passes the fp16 limit (inf, then NaN)
+        with torch.autocast(self.device.type, enabled=False):
+            return self.projector(h.float())  # [B, latent_dim] -> [B, projector_dim]
 
     def training_step(self, batch, batch_idx):
         loss = self._common_step(batch, "train")

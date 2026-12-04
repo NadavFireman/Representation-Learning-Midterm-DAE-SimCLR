@@ -59,7 +59,7 @@ def run(mode):
     if config.SEARCH:
         num_epochs = config.SWEEP_NUM_EPOCHS  # proxy setting for tuning
     elif mode in config.PRETRAIN_MODES:
-        num_epochs = config.NUM_EPOCHS  # the DAE and SimCLR: fixed, no early stopping
+        num_epochs = config.NUM_EPOCHS  # the DAE: fixed; SimCLR: a cap, EarlyStopping ends it sooner
     else:
         num_epochs = config.TARGET_NUM_EPOCHS  # the classifiers: a cap in rounds, EarlyStopping ends them sooner
     # Epochs per round: a round is as many images as 100% of the labels (config.TARGET_NUM_EPOCHS)
@@ -110,6 +110,9 @@ def run(mode):
         callbacks.append(KNNCallback())  # val k-NN (and the test curve) every epoch, test k-NN at the end
         # The DAE and SimCLR are judged by their h: keep the epoch with the best val k-NN.
         callbacks.append(ModelCheckpoint(dirpath=checkpoint_dir, monitor="val_knn_top1", mode="max"))
+        if mode == "pretrain_simclr" and not config.SEARCH:
+            # SimCLR's epochs are a cap: stop after SIMCLR_PATIENCE epochs without a better val k-NN
+            callbacks.append(EarlyStopping(monitor="val_knn_top1", mode="max", patience=config.SIMCLR_PATIENCE))
     else:
         callbacks.append(ConfusionMatrixCallback())  # a classifier: its test confusion matrix
         # Stop on and keep the best val_accuracy.

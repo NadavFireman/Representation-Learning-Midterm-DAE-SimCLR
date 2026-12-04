@@ -125,12 +125,13 @@ def settings(mode, model):
                   f"{config.DATA_FRACTION:.0%} of the training images", f"{epochs} epochs, checkpoint: best val k-NN"]
     elif mode == "pretrain_simclr":
         loss = f"margin {config.TRIPLET_MARGIN}" if config.CONTRASTIVE_LOSS == "triplet" else f"tau {config.TEMPERATURE}"
-        epochs = config.SWEEP_NUM_EPOCHS if config.SEARCH else config.NUM_EPOCHS
+        epochs = (f"{config.SWEEP_NUM_EPOCHS} epochs" if config.SEARCH else
+                  f"up to {config.NUM_EPOCHS} epochs, patience {config.SIMCLR_PATIENCE}")
         parts += [f"channels {config.CHANNELS[0]}-{config.CHANNELS[1]}", f"activation {config.ACTIVATION or 'the backbone own'}",
                   f"loss {config.CONTRASTIVE_LOSS} ({loss})", f"recipe {config.RECIPE}", f"projector {config.PROJECTOR_DIM}",
                   f"{config.SIMCLR_OPTIMIZER} lr {config.SIMCLR_LR}, weight decay {config.SIMCLR_WD}",
                   f"scheduler {config.SIMCLR_SCHEDULER}", f"batch {config.SIMCLR_BATCH_SIZE}",
-                  f"{epochs} epochs, checkpoint: best val k-NN"]
+                  f"{epochs}, checkpoint: best val k-NN"]
     elif mode in ("knn", "analysis"):
         parts += [f"k-NN k={config.KNN_K}, no training"]
     else:

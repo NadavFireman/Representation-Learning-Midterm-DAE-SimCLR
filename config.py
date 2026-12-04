@@ -25,15 +25,17 @@ BACKBONE = "small"  # the encoder: "small" (the course encoder) or "resnet18"
 CHANNELS = (32, 64)  # the output channels of the small encoder's two conv layers (--channels)
 DECODER = "light"  # the DAE decoder: "light" or "resnet18" (inverted ResNet-18)
 
-# Part B: SimCLR (--mode pretrain_simclr). The encoder, NUM_EPOCHS and the k-NN checkpoint are the DAE's
+# Part B: SimCLR (--mode pretrain_simclr). The encoder and the k-NN checkpoint are the DAE's
+SIMCLR_NUM_EPOCHS = 200  # a cap: the run stops after SIMCLR_PATIENCE epochs without a better val k-NN
+SIMCLR_PATIENCE = 30  # the val k-NN curve is noisy and rises slowly, so a short patience stops too early
 SIMCLR_BATCH_SIZE = 256  # the other rows of the batch are the negatives (as in the course)
 SIMCLR_LR = 0.001
 SIMCLR_WD = 0.0
 SIMCLR_OPTIMIZER = "adam"  # the course SimCLR: Adam, lr 0.001
 SIMCLR_SCHEDULER = "none"  # "none" or "cosine"
 CONTRASTIVE_LOSS = "nt_xent"  # model.CONTRASTIVE_LOSSES
-TEMPERATURE = 0.07  # nt_xent and dcl (the course value)
-TRIPLET_MARGIN = 0.2  # triplet (the course value)
+TEMPERATURE = 0.035  # nt_xent and dcl, tuned on val (the course: 0.07)
+TRIPLET_MARGIN = 0.05  # triplet, tuned on val (the course: 0.2)
 PROJECTOR_DIM = 128  # g(h) width; its hidden layer is 4 times this
 RECIPE = None  # set by utils.parse_args: --recipe, default augmentations.SIMCLR_DEFAULT
 
@@ -70,7 +72,7 @@ LIMIT_BATCHES = 1.0  # fraction of the batches per epoch; an int means that many
 
 # The modes of train.py (--mode), see utils.MODES
 SAVE_ENCODER_MODES = ("pretrain", "pretrain_supervise_encoder", "pretrain_simclr")  # these write an encoder file
-PRETRAIN_MODES = ("pretrain", "pretrain_simclr")  # no labels: fixed epochs, checkpoint by val k-NN
+PRETRAIN_MODES = ("pretrain", "pretrain_simclr")  # no labels: checkpoint by val k-NN
 MODEL_NAME = "pretrain"
 
 DATASET = "TinyImageNet"  # set by --dataset; CIFAR100 is the transfer set

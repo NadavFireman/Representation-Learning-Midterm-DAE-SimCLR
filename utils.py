@@ -99,8 +99,9 @@ def parse_args():
     parser.add_argument(
         "--num_epochs",
         type=int,
-        default=config.NUM_EPOCHS,
+        default=None,
         help="Epochs of the DAE (pretrain), fixed, no early stopping. Default: config.NUM_EPOCHS. "
+        "pretrain_simclr: a cap, default config.SIMCLR_NUM_EPOCHS. "
         "The classifiers use config.TARGET_NUM_EPOCHS as a cap instead.",
     )
     parser.add_argument(
@@ -195,7 +196,10 @@ def parse_args():
     config.DAE_SCHEDULER = args.scheduler
     config.DATA_FRACTION = args.data_fraction
     config.LABEL_FRACTION = args.label_fraction
-    config.NUM_EPOCHS = args.num_epochs
+    if args.num_epochs is not None:
+        config.NUM_EPOCHS = args.num_epochs
+    elif args.mode == "pretrain_simclr" and not args.search:
+        config.NUM_EPOCHS = config.SIMCLR_NUM_EPOCHS  # Part B only; the DAE keeps NUM_EPOCHS
     config.BACKBONE = args.backbone
     config.DECODER = args.decoder
     config.TRAIN_SEED = args.seed
