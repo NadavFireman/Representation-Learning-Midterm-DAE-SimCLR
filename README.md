@@ -13,7 +13,7 @@ data is a LightningDataModule (`datamodule.py`), and every run is one call of
 
 ### On Colab (as used for the report)
 
-Open `colab_train_MA_A.ipynb`
+Part A: open `colab_train_MA_A.ipynb`
 ([open in Colab](https://colab.research.google.com/github/NadavFireman/Representation-Learning-Midterm-DAE-SimCLR/blob/main/colab_train_MA_A.ipynb))
 with a GPU runtime (L4) and run all the cells. The notebook only clones the repository,
 installs it, mounts Google Drive, starts TensorBoard and calls `train.py`, one call per run:
@@ -111,17 +111,16 @@ training images as 100% of the labels), with a cap of 100 rounds.
 
 Every choice was made on val, by k-NN accuracy for the DAE and not by its reconstruction
 error. The searches were small grids run one after the other, the winner of each carried
-to the next. Their launchers were Colab notebooks that only looped over calls like these,
-and are not part of the repository:
+to the next. Their launchers were Colab notebooks that only looped over `train.py` calls
+with `--search` or `--tune`, and are not part of the repository.
 
-```bash
-# the DAE, proxy setting (221 trials): 10% of the training images, 10 epochs
-python train.py --mode pretrain --search --data_fraction 0.1 --noise_type patch_mask --noise_level 0.5
-# the DAE on all the training images (47 trials), then the three best with two more seeds
-python train.py --mode pretrain --tune --num_epochs 20 --noise_type salt_pepper --noise_level 0.5 --dropout 0.4
-# the fine-tuning recipe (33 runs): one hyperparameter at a time, on 10% of the labels
-python train.py --mode finetune --encoder dae --tune --label_fraction 0.1 --patience 3 --max_rounds 50 --lr 3e-4
-```
+- **The DAE**: 221 trials in a proxy setting (10% of the training images, 10 epochs), then
+  47 trials on all the training images, and the three best again with two more seeds.
+- **The fine-tuning recipe**: 33 runs, one hyperparameter at a time, on 10% of the labels.
+- **SimCLR (Part B)**: 80 trials of 10 epochs, scored by val k-NN (`sweep_results_simclr.csv`
+  in `midterm_partB`): τ of NT-Xent and DCL (0.009 to 0.5), the margin of the triplet loss
+  (0.01 to 1.0), the batch size (32 to 1,024) and 13 augmentation recipes. The leading
+  values were repeated with two more seeds.
 
 ## Files
 
@@ -146,16 +145,11 @@ python train.py --mode finetune --encoder dae --tune --label_fraction 0.1 --pati
 
 The logs of every run are shared on Google Drive (TensorBoard events, settings and results):
 
-- The 47 final runs: [midterm_final](https://drive.google.com/drive/folders/1r4T1nkcCEf8XEsXHHZT5ghV8tsOcA9ow?usp=sharing)
-- The tuning runs: [midterm_runs](https://drive.google.com/drive/folders/1abQOyFbXNlbTOeBvXiSFEFRY8sn7_HuF?usp=sharing)
+- Part A, the 47 final runs: [midterm_final](https://drive.google.com/drive/folders/1r4T1nkcCEf8XEsXHHZT5ghV8tsOcA9ow?usp=sharing)
+- Part A, the tuning runs: [midterm_runs](https://drive.google.com/drive/folders/1abQOyFbXNlbTOeBvXiSFEFRY8sn7_HuF?usp=sharing)
 - Part B, the 28 final runs and the search runs: [midterm_partB](https://drive.google.com/drive/folders/1_cju1eGzLF0rvy4XHYqz3-pGeQICruZP?usp=sharing)
 - Part B, the first checks: [midterm_partB_checks](https://drive.google.com/drive/folders/1DDDVatbgVOr1LvJBLvKK5Xj_GzuvLous?usp=sharing)
 
-Every run has its own folder, for example
-`date25112026_time123303_CNN3_final_analysis_DAE_on_TinyImageNet_seed42`, with its
-TensorBoard logs, every setting (`hparams.yaml`), the results (`results.json`) and
-`run_info.txt`. The saved encoders are in `encoders/`. To view the logs:
-
-```bash
-tensorboard --logdir <output_dir>
-```
+Every run has its own folder with its TensorBoard logs, every setting (`hparams.yaml`),
+the results (`results.json`) and `run_info.txt`. The saved encoders are in `encoders/`.
+To view the logs: `tensorboard --logdir <output_dir>`.
