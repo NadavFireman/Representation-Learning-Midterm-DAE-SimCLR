@@ -2,7 +2,8 @@
 
 Midterm assignment of the Representation Learning course (HIT, 2026).
 Part A trains a denoising autoencoder (DAE) on Tiny-ImageNet without labels and
-evaluates its encoder. Part B (SimCLR) is not here yet.
+evaluates its encoder. Part B trains the same encoder with SimCLR, compares three contrastive
+losses (NT-Xent, DCL and triplet) and tests the role of the augmentations.
 
 Built on the course pipeline: the models are LightningModules (`model.py`), the
 data is a LightningDataModule (`datamodule.py`), and every run is one call of
@@ -22,6 +23,10 @@ Every output goes to the folder `RepL/Midterm/midterm_final` on your Drive (`DRI
 the Drive cell; it is created if it does not exist). After a disconnect, run the cells
 again: a finished run (it has `results.json`) is skipped, and an unfinished one continues
 from its `last.ckpt`.
+
+Part B: open `colab_train_MA_B.ipynb`
+([open in Colab](https://colab.research.google.com/github/NadavFireman/Representation-Learning-Midterm-DAE-SimCLR/blob/main/colab_train_MA_B.ipynb))
+the same way: 28 runs, about 26 hours on an L4, written to `RepL/Midterm/midterm_partB`.
 
 ### Locally
 
@@ -45,11 +50,20 @@ python train.py --mode finetune --encoder dae --label_fraction 0.1           # a
 python train.py --mode pretrain_supervise_encoder --label_fraction 0.1       # the supervised baseline; also 0.01 and 1.0
 ```
 
+Part B, for each loss (`nt_xent`, `dcl`, `triplet`); the evaluation modes are those of Part A:
+
+```bash
+python train.py --mode pretrain_simclr --contrastive_loss dcl                # SimCLR; saves its encoder
+python train.py --mode pretrain_simclr --contrastive_loss dcl --recipe crop+color   # another augmentation recipe
+python train.py --mode knn --encoder simclr --contrastive_loss dcl           # also linear_probe and analysis
+```
+
 ## The modes and flags of train.py
 
 | `--mode` | What it does |
 |---|---|
 | `pretrain` | Trains the DAE on Tiny-ImageNet without labels and saves its encoder. |
+| `pretrain_simclr` | Part B: trains the encoder with SimCLR on two augmented views of every image and saves it. |
 | `pretrain_supervise_encoder` | The same encoder trained from scratch with labels (the supervised baseline). |
 | `linear_probe` | The saved encoder stays frozen; only a new linear head is trained. |
 | `finetune` | The saved encoder and a new head are trained together. |
@@ -58,7 +72,10 @@ python train.py --mode pretrain_supervise_encoder --label_fraction 0.1       # t
 
 | Flag | Values |
 |---|---|
-| `--encoder` | `dae`, `supervised` or `random`: the encoder that the evaluation modes load. |
+| `--encoder` | `dae`, `simclr`, `supervised` or `random`: the encoder that the evaluation modes load. |
+| `--contrastive_loss` | `nt_xent`, `dcl` or `triplet` (Part B). The evaluation modes need it too: it is part of the encoder's file name. |
+| `--temperature`, `--margin` | τ of NT-Xent and DCL (default 0.035) and the margin of the triplet loss (default 0.05). |
+| `--recipe` | The augmentations of the two views, from `crop`, `color`, `blur` and `cutout`, joined with `+` (default `crop+color+blur`). |
 | `--noise_level` | The corruption level of the DAE. `0` is the plain autoencoder; add it to load the AE too (`--encoder dae --noise_level 0`). |
 | `--dataset` | `tinyimagenet`, or `cifar100` for transfer. |
 | `--label_fraction` | `1.0`, `0.1` or `0.01`: a class-balanced share of the labels, the same images for every model. |
@@ -83,6 +100,7 @@ CIFAR-100 (the transfer set) is upscaled to 64×64 and split the same way (45,00
 | Run | Settings |
 |---|---|
 | DAE | CNN-3 encoder (two 3×3 conv layers, 32 and 64 channels, stride 2, GELU, and a Linear layer); h is its output, 256 numbers. Salt and pepper on 50% of the pixels, dropout 0.4 on h, AdamW, lr 1e-3, weight decay 0.01, batch 512, horizontal flip, MSE, 20 epochs. The kept checkpoint is the epoch with the best val k-NN. |
+| SimCLR (Part B) | The same CNN-3 encoder and a projector (Linear 512, ReLU, Linear 128) that is discarded after training. Adam, lr 1e-3, batch 256, τ 0.035 (NT-Xent, DCL), margin 0.05 (triplet), recipe `crop+color+blur`. Up to 200 epochs: a run stops after 30 epochs with no better val k-NN, and the kept checkpoint is the epoch with the best val k-NN. |
 | Linear probe | AdamW, lr 1e-3, batch 256, flip, label smoothing 0.1. |
 | Fine-tuning and the supervised baseline | The recipe tuned on val (`config.TUNED`): SGD with Nesterov momentum, lr 0.003, weight decay 1e-5, dropout 0.5, `crop_jitter`, batch 256. In fine-tuning the new head's learning rate is 3 times the encoder's. |
 
@@ -112,14 +130,16 @@ python train.py --mode finetune --encoder dae --tune --label_fraction 0.1 --pati
 | `train.py` | One run: builds the model and the data, trains, validates and tests. |
 | `config.py` | All the settings. |
 | `utils.py` | Command-line flags, encoder file names, building the model for each mode. |
-| `model.py` | The encoders, the decoders, the DAE, the classifier and the supervised encoder. |
+| `model.py` | The encoders, the decoders, the DAE, SimCLR, the classifier and the supervised encoder. |
+| `losses.py` | NT-Xent, DCL and the triplet loss. |
 | `datamodule.py` | Tiny-ImageNet and CIFAR-100, the splits and the label subsets. |
-| `augmentations.py` | The transforms and the Tiny-ImageNet normalization. |
+| `augmentations.py` | The transforms, the SimCLR recipes and the Tiny-ImageNet normalization. |
 | `knn.py` | k-NN evaluation. |
 | `callbacks.py` | Per-epoch k-NN, per-epoch metrics, progress bar. |
 | `analysis.py` | Per-class accuracy, t-SNE, retrieval and robustness. |
 | `run_info.py` | The run folder name and `run_info.txt`. |
 | `colab_train_MA_A.ipynb` | Launcher: every final run of Part A. |
+| `colab_train_MA_B.ipynb` | Launcher: every final run of Part B. |
 | `requirements.txt` | The packages, next to torch and torchvision. |
 
 ## Logs
@@ -128,6 +148,8 @@ The logs of every run are shared on Google Drive (TensorBoard events, settings a
 
 - The 47 final runs: [midterm_final](https://drive.google.com/drive/folders/1r4T1nkcCEf8XEsXHHZT5ghV8tsOcA9ow?usp=sharing)
 - The tuning runs: [midterm_runs](https://drive.google.com/drive/folders/1abQOyFbXNlbTOeBvXiSFEFRY8sn7_HuF?usp=sharing)
+- Part B, the 28 final runs and the search runs: [midterm_partB](https://drive.google.com/drive/folders/1_cju1eGzLF0rvy4XHYqz3-pGeQICruZP?usp=sharing)
+- Part B, the first checks: [midterm_partB_checks](https://drive.google.com/drive/folders/1DDDVatbgVOr1LvJBLvKK5Xj_GzuvLous?usp=sharing)
 
 Every run has its own folder, for example
 `date25112026_time123303_CNN3_final_analysis_DAE_on_TinyImageNet_seed42`, with its
